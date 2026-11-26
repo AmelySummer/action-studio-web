@@ -1,14 +1,17 @@
 const heartIcon='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1.1-1.1a5.5 5.5 0 0 0-7.8 7.8L12 21l8.8-8.6a5.5 5.5 0 0 0 0-7.8Z"/></svg>';
 let participant='', state=null, stateSignature='', selectedWork=null, uploadData='', apiReady=false, drafts={};
+let connecting=null, uploadPending=false, imagesUnavailable=false;
 const starterWorks=Array.from({length:11},(_,i)=>({id:'starter-'+(i+1),title:'Стартовая работа '+(i+1),image:'assets/starters/frame-'+(i+1)+'.jpg',starter:true}));
 starterWorks.forEach(w=>add(w.image,w.title));
 const profile=new URLSearchParams(location.search).get('participant')||'default';
 const participantKey='action-gallery-participant-'+profile;
-function toast(text){$('#toast').textContent=text;$('#toast').hidden=false;clearTimeout(toast.timer);toast.timer=setTimeout(()=>$('#toast').hidden=true,4500)}
-async function api(path,body){if(window.galleryCloud)return galleryCloud.request(path,body);const res=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-Participant':participant},body:body===undefined?undefined:JSON.stringify(body)});let data;try{data=await res.json()}catch{throw Error('Сервер галереи недоступен. Запустите локальную рабочую версию.')}if(!res.ok)throw Error(data.error||'Не удалось выполнить действие.');return data}
+function toast(text,duration=4500){$('#toast').textContent=text;$('#toast').hidden=false;clearTimeout(toast.timer);if(duration)toast.timer=setTimeout(()=>$('#toast').hidden=true,duration)}
+async function api(path,body){if(window.galleryCloud)return galleryCloud.request(path,body);const res=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-Participant':participant},body:body===undefined?undefined:JSON.stringify(body)});let data;try{data=await res.json()}catch{throw Error('Не удалось подключиться к галерее.')}if(!res.ok)throw Object.assign(Error(data.error||'Не удалось выполнить действие.'),{status:res.status});return data}
 function el(tag,text,cls){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e}
 function renderMine(){const list=$('#my-list');list.replaceChildren();const statuses={pending:'На модерации',approved:'Опубликована',rejected:'Не одобрена'};for(const w of state.mine){const row=el('div',undefined,'submission-row');row.append(el('strong',w.title),el('span',statuses[w.status]));list.append(row)}if(!state.mine.length)list.append(el('p','Вы ещё не отправляли работы.'))}
 function renderState(next){state=next;const phase=state.settings.phase;
+if(next.imagesUnavailable&&!imagesUnavailable)toast('Часть работ пока не загрузилась. Галерея попробует еще раз.');
+imagesUnavailable=!!next.imagesUnavailable;
 const submissionHeading=$('#submission-heading');
 if(submissionHeading){
 submissionHeading.hidden=!['upload','voting','words'].includes(phase);
@@ -19,7 +22,7 @@ submissionHeading.replaceChildren(...lines.flatMap((line,i)=>i?[document.createT
 }
 }
 $('#add-impression').hidden=phase!=='words';
-$('.upload').hidden=phase!=='upload';$('#empty').textContent=state.settings.liked?'Пока нет работ с лайками':'Здесь скоро появятся работы. Загрузите свою.';
+$('.upload').hidden=phase!=='upload';$('#empty').textContent=imagesUnavailable?'Работы пока не загрузились. Галерея попробует еще раз.':state.settings.liked?'Пока нет работ с лайками':'Здесь скоро появятся работы. Загрузите свою.';
 // Published works replace starters one for one; the liked-only view stays literal.
 const remainingStarters=state.settings.liked?[]:starterWorks.slice(state.works.length);
 const shown=[...remainingStarters,...state.works.filter(w=>!state.settings.liked||w.likes>0)];const words=state.words;
@@ -79,7 +82,42 @@ if(control.isConnected){control.classList.remove('like-pop');void control.offset
 }
 window.openWork=work=>{selectedWork=null;$('#work-actions').replaceChildren();if(work)renderWork(work)};
 async function refresh(){renderState(await api('state'))}
-$('.upload').onclick=()=>{if(!apiReady){toast('Откройте рабочую галерею на порту 8767.');return}$('#submission').showModal()};$('.upload').onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();$('.upload').click()}};
+
+function connect(){
+ if(apiReady)return Promise.resolve();
+ if(connecting)return connecting;
+ connecting=(async()=>{
+  if(!participant){
+   participant=(await api('join',{})).token;
+   if(!window.galleryCloud)try{localStorage.setItem(participantKey,participant)}catch{}
+  }
+  await refresh();
+  apiReady=true;
+  setInterval(()=>{if(!document.hidden&&!$('#work-actions input:focus'))refresh().catch(()=>{})},2500);
+ })().finally(()=>connecting=null);
+ return connecting;
+}
+
+function connectionError(error){
+ const limited=Number(error.status??error.statusCode)===429;
+ toast(limited?'Слишком много подключений. Попробуйте чуть позже.':
+  'Не удалось подключиться к галерее. Проверьте интернет и попробуйте еще раз.');
+ console.error(error);
+}
+
+const connectingText='Подключаемся к галерее…';
+$('.upload').onclick=async()=>{
+ if(uploadPending)return;
+ uploadPending=true;
+ if(!apiReady)toast(connectingText,0);
+ try{
+  await connect();
+  if($('#toast').textContent===connectingText)$('#toast').hidden=true;
+  if(state.settings.phase==='upload')$('#submission').showModal();
+  else toast('Прием работ завершен.');
+ }catch(error){connectionError(error)}finally{uploadPending=false}
+};
+$('.upload').onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();$('.upload').click()}};
 $('.upload').removeAttribute('for');document.querySelectorAll('.dialog-close').forEach(b=>b.onclick=()=>b.closest('dialog').close());
 let uploadVersion=0;
 async function loadFile(f){const version=++uploadVersion;uploadData='';$('#upload-preview').hidden=true;$('#drop-zone').hidden=false;$('#submit-error').textContent='';if(!f)return;if(!['image/png','image/jpeg'].includes(f.type)||f.size>20_000_000){$('#submit-error').textContent='Выберите PNG или JPEG до 20 МБ.';return}const url=URL.createObjectURL(f);try{const img=new Image();img.src=url;await img.decode();if(version!==uploadVersion)return;const scale=Math.min(1,2000/Math.max(img.width,img.height));const c=document.createElement('canvas');c.width=Math.max(1,Math.round(img.width*scale));c.height=Math.max(1,Math.round(img.height*scale));const ctx=c.getContext('2d');ctx.fillStyle='#07080b';ctx.fillRect(0,0,c.width,c.height);ctx.drawImage(img,0,0,c.width,c.height);uploadData=c.toDataURL('image/jpeg',.9);$('#upload-filename').textContent=f.name;$('#upload-preview').hidden=false;$('#drop-zone').hidden=true}catch{if(version===uploadVersion)$('#submit-error').textContent='Не удалось открыть изображение.'}finally{URL.revokeObjectURL(url)}}
@@ -91,7 +129,10 @@ for(const type of ['dragleave','drop'])dropZone.addEventListener(type,e=>{e.prev
 dropZone.addEventListener('drop',e=>{if(e.dataTransfer.files.length!==1){$('#submit-error').textContent='Перетащите одно изображение.';return}loadFile(e.dataTransfer.files[0])});
 $('#submission').addEventListener('dragover',e=>e.preventDefault());$('#submission').addEventListener('drop',e=>e.preventDefault());
 $('#submit-form').onsubmit=async e=>{e.preventDefault();const form=e.target,button=form.querySelector('button[type=submit]');if(!uploadData){$('#submit-error').textContent='Дождитесь загрузки изображения.';return}button.disabled=true;$('#submit-error').textContent='';try{await api('submit',{image:uploadData.split(',')[1]});form.reset();uploadData='';$('#upload-preview').hidden=true;$('#drop-zone').hidden=false;$('#submission').close();toast('Работа отправлена на модерацию');await refresh()}catch(err){$('#submit-error').textContent=err.message}finally{button.disabled=false}};
-(async()=>{try{participant=localStorage.getItem(participantKey)||'';if(window.galleryCloud||!participant){participant=(await api('join',{})).token;localStorage.setItem(participantKey,participant)}await refresh();apiReady=true;setInterval(()=>{if(!document.hidden&&!$('#work-actions input:focus'))refresh().catch(()=>{})},2500)}catch(e){if(window.galleryCloud){$('#empty').hidden=items.length>0;$('#empty').textContent='Не удалось подключиться к галерее. Обновите страницу.';console.error(e)}}})();
+if(!window.galleryCloud)try{participant=localStorage.getItem(participantKey)||''}catch{}
+function connectOnOpen(){connect().catch(error=>{if(!uploadPending)connectionError(error)})}
+connectOnOpen();
+window.addEventListener('online',connectOnOpen);
 
 $('#add-impression').onclick=()=>$('#impression-dialog').showModal();
 $('#impression-form').onsubmit=async e=>{
